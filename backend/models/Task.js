@@ -126,4 +126,4 @@ async function getProgress(eventId) {
   };
 }
 
-module.exports = { listByEvent, create, update, remove, getProgress, getCrossEventTasks, getPlanningSummary };
+module.exports = { listByEvent, create, update, remove, getProgress };

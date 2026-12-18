@@ -4,6 +4,7 @@ const { verifyToken, authorizeRoles } = require("../middleware/auth");
 const httpError = require("../utils/httpError");
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const Budget = require("../models/Budget");
+const Event = require("../models/Event");
 
 function checkId(req) {
   if (!UUID_RE.test(req.params.eventId)) throw httpError(400, "Invalid event id");
@@ -18,8 +19,6 @@ router.get(
     checkId(req);
     const event = await Event.findById(req.params.eventId);
     if (!event) throw httpError(404, "Event not found");
-    if (event.status === "CANCELLED")
-      throw httpError(409, "Event is cancelled");
     const { budget, expenses, summary } = await Budget.getBudgetWithSummary(
       req.params.eventId
     );

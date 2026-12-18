@@ -4,6 +4,7 @@ const Registration = require("../models/Registration");
 const Notification = require("../models/Notification");
 const { verifyToken, optionalAuth, authorizeRoles } = require("../middleware/auth");
 const httpError = require("../utils/httpError");
+const db = require("../config/db");
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const adminOnly = [verifyToken, authorizeRoles("ADMIN", "SUPER_ADMIN")];
@@ -129,6 +130,45 @@ async function sendList(res, options) {
   res.json(body);
 }
 
+// GET /api/events/schedule/check  (ADMIN, SUPER_ADMIN)
+router.get("/schedule/check", ...adminOnly, async (req, res) => {
+  const { venue, startsAt, endsAt, excludeId } = req.query || {};
+  if (!venue) {
+    return res.status(400).json({ message: "Venue is required", conflicts: [] });
+  }
+  if (!startsAt || !endsAt) {
+    return res.status(400).json({ message: "startsAt and endsAt are required", conflicts: [] });
+  }
+  const starts = new Date(startsAt);
+  const ends = new Date(endsAt);
+  if (isNaN(starts.getTime()) || isNaN(ends.getTime())) {
+    return res.status(400).json({ message: "Invalid date format", conflicts: [] });
+  }
+  if (ends <= starts) {
+    return res.status(400).json({ message: "endsAt must be after startsAt", conflicts: [] });
+  }
+  const { rows } = await db.query(
+    `SELECT id, title, venue, starts_at, ends_at, status FROM events WHERE LOWER(TRIM(venue)) = LOWER(TRIM($1)) AND status <> 'CANCELLED'`,
+    [venue.trim()]
+  );
+  const conflicts = [];
+  for (const row of rows) {
+    // Skip the event being excluded (for update operations)
+    if (excludeId && row.id === excludeId) continue;
+    const otherStarts = new Date(row.starts_at);
+    const otherEnds = new Date(row.ends_at);
+    if (starts < otherEnds && ends > otherStarts) {
+      conflicts.push({
+        id: row.id,
+        title: row.title,
+        startsAt: row.starts_at,
+        endsAt: row.ends_at,
+      });
+    }
+  }
+  res.json({ conflicts });
+});
+
 // GET /api/events  (public)  Published events only, earliest first.
 router.get("/", async (req, res) => {
   await sendList(res, listOptions(req));
@@ -159,6 +199,30 @@ router.post("/", ...adminOnly, async (req, res) => {
   const data = validate(body, true);
   if (data.endsAt <= data.startsAt) throw httpError(400, "endsAt must be after startsAt");
 
+  // Check venue conflict (same venue case-insensitive, not CANCELLED, overlapping time)
+  const { rows: conflictRows } = await db.query(
+    `SELECT id, title, venue, starts_at, ends_at FROM events WHERE LOWER(TRIM(venue)) = LOWER(TRIM($1)) AND status <> 'CANCELLED'`,
+    [data.venue]
+  );
+  const conflicts = [];
+  for (const row of conflictRows) {
+    const otherStarts = new Date(row.starts_at);
+    const otherEnds = new Date(row.ends_at);
+    const starts = new Date(data.startsAt);
+    const ends = new Date(data.endsAt);
+    if (starts < otherEnds && ends > otherStarts) {
+      conflicts.push({
+        id: row.id,
+        title: row.title,
+        startsAt: row.starts_at,
+        endsAt: row.ends_at,
+      });
+    }
+  }
+  if (conflicts.length > 0) {
+    return res.status(409).json({ message: "Venue conflict", conflicts: conflicts });
+  }
+
   const event = await Event.create({ ...data, createdBy: req.user.id });
   res.status(201).json({ event });
 });
@@ -175,19 +239,45 @@ router.patch("/:id", ...adminOnly, async (req, res) => {
   const endsAt = changes.endsAt || current.endsAt;
   if (endsAt <= startsAt) throw httpError(400, "endsAt must be after startsAt");
 
-  const registered = current.registeredCount || 0;
+  // Check venue conflict on update (same venue case-insensitive, not CANCELLED, overlapping time, excluding current event)
+  if (changes.venue !== undefined) {
+    const { rows: conflictRows } = await db.query(
+      `SELECT id, title, venue, starts_at, ends_at FROM events WHERE LOWER(TRIM(venue)) = LOWER(TRIM($1)) AND status <> 'CANCELLED'`,
+      [changes.venue]
+    );
+    const conflicts = [];
+    for (const row of conflictRows) {
+      if (row.id === req.params.id) continue;
+      const otherStarts = new Date(row.starts_at);
+      const otherEnds = new Date(row.ends_at);
+      const starts = changes.startsAt || current.startsAt;
+      const ends = changes.endsAt || current.endsAt;
+      if (new Date(starts) < otherEnds && new Date(ends) > otherStarts) {
+        conflicts.push({
+          id: row.id,
+          title: row.title,
+          startsAt: row.starts_at,
+          endsAt: row.ends_at,
+        });
+      }
+    }
+    if (conflicts.length > 0) {
+      return res.status(409).json({ message: "Venue conflict", conflicts: conflicts });
+    }
+  }
 
+  // Status move validation
   if (changes.status && changes.status !== current.status) {
     if (!(MOVES[current.status] || []).includes(changes.status)) {
       throw httpError(409, `Cannot move an event from ${current.status} to ${changes.status}`);
     }
-    if (changes.status === "DRAFT" && registered > 0) {
+    if (changes.status === "DRAFT" && current.registeredCount > 0) {
       throw httpError(409, "This event has registrations. Cancel it instead of moving it back to draft");
     }
   }
 
-  if (changes.capacity !== undefined && changes.capacity < registered) {
-    throw httpError(409, `${registered} people are already registered, so capacity cannot be lower`);
+  if (changes.capacity !== undefined && changes.capacity < current.registeredCount) {
+    throw httpError(409, `${current.registeredCount} people are already registered, so capacity cannot be lower`);
   }
 
   res.json({ event: await Event.update(req.params.id, changes) });
@@ -198,9 +288,11 @@ router.delete("/:id", ...adminOnly, async (req, res) => {
   checkId(req);
   const current = await Event.findById(req.params.id);
   if (!current) throw httpError(404, "Event not found");
+
   if (current.status !== "DRAFT") {
     throw httpError(409, "Only draft events can be deleted. Cancel the event instead");
   }
+
   await Event.remove(req.params.id);
   res.status(204).end();
 });

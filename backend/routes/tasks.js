@@ -5,6 +5,15 @@ const httpError = require("../utils/httpError");
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const Task = require("../models/Task");
 const User = require("../models/User");
+const Event = require("../models/Event");
+
+function checkEventId(req) {
+  if (!UUID_RE.test(req.params.eventId)) throw httpError(400, "Invalid event id");
+}
+
+function checkTaskId(req) {
+  if (!UUID_RE.test(req.params.taskId)) throw httpError(400, "Invalid task id");
+}
 
 // GET /api/events/:eventId/tasks
 router.get(
@@ -15,8 +24,6 @@ router.get(
     checkId(req);
     const event = await Event.findById(req.params.eventId);
     if (!event) throw httpError(404, "Event not found");
-    if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
-
     const { status, assignedTo, overdue } = req.query;
     let query = { eventId: req.params.eventId };
     if (status) query.status = status;
@@ -140,75 +147,5 @@ router.delete(
     res.status(204).end();
   }
 );
-
-// GET /api/tasks?status=&assignedTo=&overdue=true (cross-event)
-router.get("/", verifyToken, authorizeRoles("ADMIN", "SUPER_ADMIN"), async (req, res) => {
-  const { status, assignedTo, overdue } = req.query;
-  let query = {};
-  if (status) query.status = status;
-  if (assignedTo) query.assignedTo = assignedTo;
-
-const { rows: tasks } = await db.query(
-  "SELECT * FROM event_tasks" +
-    (Object.keys(query).length > 0
-      ? " WHERE " +
-        Object.keys(query)
-          .map((k, i) => k + " = $" + (i + 1))
-          .join(" AND ")
-      : "") +
-    " ORDER BY created_at DESC",
-  Object.values(query)
-);
-  // Fetch event titles and assignee names
-  const enrichedTasks = await Promise.all(
-    tasks.map(async (t) => {
-      const eventTitle = t.event_id ? (await Event.findById(t.event_id))?.title || "" : "";
-      const assigneeName =
-        t.assignedTo && t.assigneeName
-          ? t.assigneeName
-          : t.assignedTo
-          ? (await User.findById(t.assignedTo))?.fullName || null
-          : null;
-      return {
-        ...t,
-        eventTitle,
-        assigneeName,
-      };
-    })
-  );
-
-  if (overdue === "true") {
-    const today = new Date();
-    const overdueTasks = enrichedTasks.filter(
-      (t) => new Date(t.dueDate) < today && t.status !== "COMPLETED"
-    );
-    res.json({ tasks: overdueTasks });
-  } else {
-    res.json({ tasks: enrichedTasks });
-  }
-});
-
-// GET /api/tasks/workload (cross-event)
-router.get("/workload", verifyToken, authorizeRoles("ADMIN", "SUPER_ADMIN"), async (req, res) => {
-  const { rows: tasks } = await db.query(
-    "SELECT event_id, COUNT(*) as total, SUM(CASE WHEN status = 'BACKLOG' THEN 1 ELSE 0 END) as backlog, SUM(CASE WHEN status = 'IN_PROGRESS' THEN 1 ELSE 0 END) as in_progress, SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) as completed FROM event_tasks GROUP BY event_id"
-  );
-
-  const enriched = await Promise.all(
-    tasks.map(async (t) => {
-      const event = await Event.findById(t.event_id);
-      return {
-        event_id: t.event_id,
-        title: event ? event.title : "Unknown Event",
-        total: t.total,
-        backlog: t.backlog,
-        in_progress: t.in_progress,
-        completed: t.completed,
-      };
-    })
-  );
-
-  res.json({ workload: enriched });
-});
 
 module.exports = router;
