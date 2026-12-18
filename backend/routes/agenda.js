@@ -1,311 +1,205 @@
-
 const express = require("express");
 const router = express.Router();
 const { verifyToken, authorizeRoles } = require("../middleware/auth");
+const { ADMIN_ROLES } = require("../config/roles");
 const httpError = require("../utils/httpError");
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AgendaItem = require("../models/AgendaItem");
 const Event = require("../models/Event");
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ITEM_TYPES = ["SESSION", "ACTIVITY", "BREAK"];
+const adminOnly = [verifyToken, authorizeRoles(...ADMIN_ROLES)];
+
 function checkEventId(req) {
-  if (!UUID_RE.test(req.params.eventId))
-    throw httpError(400, "Invalid event id");
+  if (!UUID_RE.test(req.params.eventId)) throw httpError(400, "Invalid event id");
 }
 
 function checkItemId(req) {
-  if (!UUID_RE.test(req.params.itemId))
-    throw httpError(400, "Invalid agenda item id");
+  if (!UUID_RE.test(req.params.itemId)) throw httpError(400, "Invalid agenda item id");
+}
+
+function parseDate(value, name) {
+  const date = value instanceof Date ? value : new Date(value);
+  if (!value || Number.isNaN(date.getTime())) throw httpError(400, `Invalid ${name} date`);
+  return date;
+}
+
+function hasOverlapConflict(items, startsAt, endsAt, location, excludeId = null) {
+  const loc = typeof location === "string" ? location.trim().toLowerCase() : "";
+  if (!loc) return false;
+
+  return items.some((item) => {
+    if (excludeId && item.id === excludeId) return false;
+    const itemLoc = typeof item.location === "string" ? item.location.trim().toLowerCase() : "";
+    if (!itemLoc || itemLoc !== loc) return false;
+    const itemStart = new Date(item.startsAt);
+    const itemEnd = new Date(item.endsAt);
+    return startsAt < itemEnd && endsAt > itemStart;
+  });
 }
 
 // GET /api/events/:eventId/agenda
-router.get(
-  "/:eventId/agenda",
-  verifyToken,
-  authorizeRoles("ADMIN", "SUPER_ADMIN"),
-  async (req, res) => {
-    checkEventId(req);
+router.get("/:eventId/agenda", ...adminOnly, async (req, res) => {
+  checkEventId(req);
 
-    const event = await Event.findById(req.params.eventId);
-    if (!event) throw httpError(404, "Event not found");
-    if (event.status === "CANCELLED")
-      throw httpError(409, "Event is cancelled");
+  const event = await Event.findById(req.params.eventId);
+  if (!event) throw httpError(404, "Event not found");
 
-    const agenda = await AgendaItem.listByEvent(req.params.eventId);
-    res.json({ agendaItems: agenda });
-  }
-);
+  const agendaItems = await AgendaItem.listByEvent(req.params.eventId);
+  res.json({ agendaItems });
+});
 
 // POST /api/events/:eventId/agenda
-router.post(
-  "/:eventId/agenda",
-  verifyToken,
-  authorizeRoles("ADMIN", "SUPER_ADMIN"),
-  async (req, res) => {
-    checkEventId(req);
+router.post("/:eventId/agenda", ...adminOnly, async (req, res) => {
+  checkEventId(req);
 
-    const event = await Event.findById(req.params.eventId);
-    if (!event) throw httpError(404, "Event not found");
-    if (event.status === "CANCELLED")
-      throw httpError(409, "Event is cancelled");
+  const event = await Event.findById(req.params.eventId);
+  if (!event) throw httpError(404, "Event not found");
+  if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
-    const {
-      title,
-      description,
-      itemType,
-      speakerName,
-      location,
-      startsAt,
-      endsAt,
-      position,
-    } = req.body || {};
+  const { title, description, itemType, speakerName, location, startsAt, endsAt } = req.body || {};
 
-    // Validate required fields
-    if (!title || title.trim().length === 0)
-      throw httpError(400, "Title is required");
-    if (title.trim().length > 150)
-      throw httpError(400, "Title must be at most 150 characters");
-
-    const itemTypeVal =
-      itemType && ["SESSION", "ACTIVITY", "BREAK"].includes(itemType)
-        ? itemType
-        : "SESSION";
-
-    // Parse dates
-    const startDate = startsAt ? new Date(startsAt) : null;
-    const endDate = endsAt ? new Date(endsAt) : null;
-
-    if (!startDate || isNaN(startDate.getTime()))
-      throw httpError(400, "Invalid startsAt date");
-    if (!endDate || isNaN(endDate.getTime()))
-      throw httpError(400, "Invalid endsAt date");
-    if (endDate <= startDate)
-      throw httpError(400, "endsAt must be after startsAt");
-
-    // Validate item lies within event window
-    const eventStart = new Date(event.starts_at);
-    const eventEnd = new Date(event.ends_at);
-
-    if (startDate <= eventStart || endDate >= eventEnd)
-      throw httpError(
-        409,
-        "Agenda item must lie within the event's time window"
-      );
-
-    // Check for overlap with existing items in the same location
-    const existingItems = await AgendaItem.listByEvent(req.params.eventId);
-
-    if (location && location.trim()) {
-      for (const item of existingItems) {
-        const itemStart = new Date(item.startsAt);
-        const itemEnd = new Date(item.endsAt);
-
-        if (
-          startDate < itemEnd &&
-          endDate > itemStart &&
-          location.trim() === item.location
-        ) {
-          throw httpError(
-            409,
-            "Another agenda item in the same location overlaps with the new time"
-          );
-        }
-      }
-    }
-
-    const agenda = await AgendaItem.create({
-      eventId: req.params.eventId,
-      title: title.trim(),
-      description: description || "",
-      itemType: itemTypeVal,
-      speakerName: speakerName || null,
-      location: location || null,
-      startsAt: startDate,
-      endsAt: endDate,
-      position: position !== undefined ? position : 0,
-    });
-
-    res.status(201).json({ agendaItem: agenda });
+  if (typeof title !== "string" || title.trim().length === 0) {
+    throw httpError(400, "Title is required");
   }
-);
-
-// PATCH /api/events/:eventId/agenda/reorder
-router.patch(
-  "/:eventId/agenda/reorder",
-  verifyToken,
-  authorizeRoles("ADMIN", "SUPER_ADMIN"),
-  async (req, res) => {
-    checkEventId(req);
-
-    const event = await Event.findById(req.params.eventId);
-    if (!event) throw httpError(404, "Event not found");
-    if (event.status === "CANCELLED")
-      throw httpError(409, "Event is cancelled");
-
-    const { orderedIds } = req.body || {};
-
-    if (!Array.isArray(orderedIds))
-      throw httpError(400, "orderedIds must be an array of strings");
-
-    // Validate all IDs are valid UUIDs
-    for (const id of orderedIds) {
-      if (!UUID_RE.test(id))
-        throw httpError(400, "Invalid agenda item id: " + id);
-    }
-
-    // Verify all items belong to this event
-    const items = await AgendaItem.listByEvent(req.params.eventId);
-    const itemIds = new Set(items.map((i) => i.id));
-
-    for (const id of orderedIds) {
-      if (!itemIds.has(id))
-        throw httpError(
-          400,
-          "Agenda item " + id + " does not belong to this event"
-        );
-    }
-
-    const reordered = await AgendaItem.reorder(orderedIds);
-    res.json({ agendaItems: reordered });
+  if (title.trim().length > 150) {
+    throw httpError(400, "Title must be at most 150 characters");
   }
-);
+  if (description !== undefined && typeof description !== "string") {
+    throw httpError(400, "Description must be text");
+  }
+
+  const itemTypeVal = itemType === undefined ? "SESSION" : itemType;
+  if (!ITEM_TYPES.includes(itemTypeVal)) {
+    throw httpError(400, `itemType must be one of: ${ITEM_TYPES.join(", ")}`);
+  }
+
+  if (speakerName !== undefined && speakerName !== null && (typeof speakerName !== "string" || speakerName.trim().length > 100)) {
+    throw httpError(400, "speakerName must be at most 100 characters");
+  }
+  if (location !== undefined && location !== null && (typeof location !== "string" || location.trim().length > 150)) {
+    throw httpError(400, "location must be at most 150 characters");
+  }
+
+  const startDate = parseDate(startsAt, "startsAt");
+  const endDate = parseDate(endsAt, "endsAt");
+  if (endDate <= startDate) throw httpError(400, "endsAt must be after startsAt");
+
+  const eventStart = new Date(event.startsAt);
+  const eventEnd = new Date(event.endsAt);
+  if (startDate < eventStart || endDate > eventEnd) {
+    throw httpError(409, "Agenda item must lie within the event's time window");
+  }
+
+  const locationVal = typeof location === "string" && location.trim() ? location.trim() : null;
+  const speakerVal = typeof speakerName === "string" && speakerName.trim() ? speakerName.trim() : null;
+
+  const existingItems = await AgendaItem.listByEvent(req.params.eventId);
+  if (hasOverlapConflict(existingItems, startDate, endDate, locationVal)) {
+    throw httpError(409, "Another agenda item in the same location overlaps with this time");
+  }
+
+  const agendaItem = await AgendaItem.create({
+    eventId: req.params.eventId,
+    title: title.trim(),
+    description: description ? description.trim() : "",
+    itemType: itemTypeVal,
+    speakerName: speakerVal,
+    location: locationVal,
+    startsAt: startDate,
+    endsAt: endDate,
+  });
+
+  res.status(201).json({ agendaItem });
+});
 
 // PATCH /api/events/:eventId/agenda/:itemId
-router.patch(
-  "/:eventId/agenda/:itemId",
-  verifyToken,
-  authorizeRoles("ADMIN", "SUPER_ADMIN"),
-  async (req, res) => {
-    checkEventId(req);
-    checkItemId(req);
+router.patch("/:eventId/agenda/:itemId", ...adminOnly, async (req, res) => {
+  checkEventId(req);
+  checkItemId(req);
 
-    const event = await Event.findById(req.params.eventId);
-    if (!event) throw httpError(404, "Event not found");
-    if (event.status === "CANCELLED")
-      throw httpError(409, "Event is cancelled");
+  const event = await Event.findById(req.params.eventId);
+  if (!event) throw httpError(404, "Event not found");
+  if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
-    const {
-      title,
-      description,
-      itemType,
-      speakerName,
-      location,
-      startsAt,
-      endsAt,
-    } = req.body || {};
+  const existing = await AgendaItem.findById(req.params.itemId, req.params.eventId);
+  if (!existing) throw httpError(404, "Agenda item not found");
 
-    const updateData = {};
+  const { title, description, itemType, speakerName, location, startsAt, endsAt } = req.body || {};
+  const updateData = {};
 
-    if (title !== undefined && title.trim())
-      updateData.title = title.trim();
-    if (description !== undefined)
-      updateData.description = description;
-    if (itemType && ["SESSION", "ACTIVITY", "BREAK"].includes(itemType))
-      updateData.itemType = itemType;
-    if (speakerName !== undefined)
-      updateData.speakerName = speakerName || null;
-    if (location !== undefined)
-      updateData.location = location || null;
-
-    if (startsAt !== undefined) {
-      const sd = new Date(startsAt);
-      if (isNaN(sd.getTime()))
-        throw httpError(400, "Invalid startsAt date");
-      updateData.startsAt = sd;
+  if (title !== undefined) {
+    if (typeof title !== "string" || title.trim().length === 0) {
+      throw httpError(400, "Title cannot be empty");
     }
-
-    if (endsAt !== undefined) {
-      const ed = new Date(endsAt);
-      if (isNaN(ed.getTime()))
-        throw httpError(400, "Invalid endsAt date");
-      updateData.endsAt = ed;
+    if (title.trim().length > 150) {
+      throw httpError(400, "Title must be at most 150 characters");
     }
-
-    // If time change, validate item stays within event window
-    if (
-      updateData.startsAt !== undefined ||
-      updateData.endsAt !== undefined
-    ) {
-      const starts = updateData.startsAt || new Date();
-      const ends = updateData.endsAt || new Date();
-
-      if (isNaN(starts.getTime()) || isNaN(ends.getTime()))
-        throw httpError(400, "Invalid date format");
-      if (ends <= starts)
-        throw httpError(400, "endsAt must be after startsAt");
-
-      const eventStart = new Date(event.starts_at);
-      const eventEnd = new Date(event.ends_at);
-
-      if (starts <= eventStart || ends >= eventEnd)
-        throw httpError(
-          409,
-          "Agenda item must lie within the event's time window"
-        );
-    }
-
-    // Check for overlap with OTHER existing items in the same location
-    const allItems = await AgendaItem.listByEvent(req.params.eventId);
-    const currentItemIdx = allItems.findIndex(
-      (i) => i.id === req.params.itemId
-    );
-
-    if (currentItemIdx === -1)
-      throw httpError(404, "Agenda item not found");
-
-    const otherItems = allItems.filter((_, i) => i !== currentItemIdx);
-
-    if (updateData.location && updateData.location.trim()) {
-      const newStart = updateData.startsAt || new Date();
-      const newEnd = updateData.endsAt || new Date();
-
-      for (const item of otherItems) {
-        const itemStart = new Date(item.startsAt);
-        const itemEnd = new Date(item.endsAt);
-
-        if (
-          newStart < itemEnd &&
-          newEnd > itemStart &&
-          updateData.location === item.location
-        ) {
-          throw httpError(
-            409,
-            "Another agenda item in the same location overlaps with the updated time"
-          );
-        }
-      }
-    }
-
-    const updated = await AgendaItem.update(
-      req.params.itemId,
-      updateData
-    );
-
-    if (!updated) throw httpError(404, "Agenda item not found");
-
-    res.json({ agendaItem: updated });
+    updateData.title = title.trim();
   }
-);
+  if (description !== undefined) {
+    if (typeof description !== "string") throw httpError(400, "Description must be text");
+    updateData.description = description.trim();
+  }
+  if (itemType !== undefined) {
+    if (!ITEM_TYPES.includes(itemType)) {
+      throw httpError(400, `itemType must be one of: ${ITEM_TYPES.join(", ")}`);
+    }
+    updateData.itemType = itemType;
+  }
+  if (speakerName !== undefined) {
+    if (speakerName !== null && (typeof speakerName !== "string" || speakerName.trim().length > 100)) {
+      throw httpError(400, "speakerName must be at most 100 characters");
+    }
+    updateData.speakerName = typeof speakerName === "string" && speakerName.trim() ? speakerName.trim() : null;
+  }
+  if (location !== undefined) {
+    if (location !== null && (typeof location !== "string" || location.trim().length > 150)) {
+      throw httpError(400, "location must be at most 150 characters");
+    }
+    updateData.location = typeof location === "string" && location.trim() ? location.trim() : null;
+  }
+  if (startsAt !== undefined) updateData.startsAt = parseDate(startsAt, "startsAt");
+  if (endsAt !== undefined) updateData.endsAt = parseDate(endsAt, "endsAt");
+
+  const effectiveStart = updateData.startsAt || new Date(existing.startsAt);
+  const effectiveEnd = updateData.endsAt || new Date(existing.endsAt);
+  const effectiveLocation = updateData.location !== undefined ? updateData.location : existing.location;
+
+  if (effectiveEnd <= effectiveStart) {
+    throw httpError(400, "endsAt must be after startsAt");
+  }
+
+  const eventStart = new Date(event.startsAt);
+  const eventEnd = new Date(event.endsAt);
+  if (effectiveStart < eventStart || effectiveEnd > eventEnd) {
+    throw httpError(409, "Agenda item must lie within the event's time window");
+  }
+
+  const allItems = await AgendaItem.listByEvent(req.params.eventId);
+  if (hasOverlapConflict(allItems, effectiveStart, effectiveEnd, effectiveLocation, req.params.itemId)) {
+    throw httpError(409, "Another agenda item in the same location overlaps with this time");
+  }
+
+  const updated = await AgendaItem.update(req.params.itemId, req.params.eventId, updateData);
+  if (!updated) throw httpError(404, "Agenda item not found");
+
+  res.json({ agendaItem: updated });
+});
 
 // DELETE /api/events/:eventId/agenda/:itemId
-router.delete(
-  "/:eventId/agenda/:itemId",
-  verifyToken,
-  authorizeRoles("ADMIN", "SUPER_ADMIN"),
-  async (req, res) => {
-    checkEventId(req);
-    checkItemId(req);
+router.delete("/:eventId/agenda/:itemId", ...adminOnly, async (req, res) => {
+  checkEventId(req);
+  checkItemId(req);
 
-    const event = await Event.findById(req.params.eventId);
-    if (!event) throw httpError(404, "Event not found");
-    if (event.status === "CANCELLED")
-      throw httpError(409, "Event is cancelled");
+  const event = await Event.findById(req.params.eventId);
+  if (!event) throw httpError(404, "Event not found");
+  if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
-    const deleted = await AgendaItem.remove(req.params.itemId);
+  const deleted = await AgendaItem.remove(req.params.itemId, req.params.eventId);
+  if (!deleted) throw httpError(404, "Agenda item not found");
 
-    if (!deleted) throw httpError(404, "Agenda item not found");
-
-    res.status(204).end();
-  }
-);
+  res.status(204).end();
+});
 
 module.exports = router;
