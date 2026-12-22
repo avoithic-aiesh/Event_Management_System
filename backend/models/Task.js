@@ -60,10 +60,14 @@ async function listByEvent(eventId, { status, assignedTo, overdue } = {}) {
   return rows.map(fromRow);
 }
 
-async function listAll({ eventId, assignedTo, status, overdue } = {}) {
+async function listAll({ eventId, assignedTo, status, overdue, organizationId } = {}) {
   const where = [];
   const params = [];
 
+  if (organizationId) {
+    params.push(organizationId);
+    where.push(`e.organization_id = $${params.length}`);
+  }
   if (eventId) {
     params.push(eventId);
     where.push(`t.event_id = $${params.length}`);
@@ -200,7 +204,7 @@ async function getProgress(eventId) {
   };
 }
 
-async function workload() {
+async function workload(organizationId) {
   const { rows } = await db.query(
     `SELECT
        u.id AS user_id,
@@ -210,10 +214,10 @@ async function workload() {
        COUNT(t.id) FILTER (WHERE t.status = 'COMPLETED')::int AS completed
      FROM users u
      LEFT JOIN event_tasks t ON t.assigned_to = u.id
-     WHERE u.status = 'ACTIVE' AND u.role = ANY($1)
+     WHERE u.status = 'ACTIVE' AND u.role = ANY($1) AND u.organization_id = $2
      GROUP BY u.id, u.full_name
      ORDER BY open DESC, u.full_name ASC`,
-    [ADMIN_ROLES]
+    [ADMIN_ROLES, organizationId]
   );
 
   return rows.map((row) => ({

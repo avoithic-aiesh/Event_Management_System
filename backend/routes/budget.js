@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const { verifyToken, authorizeRoles } = require("../middleware/auth");
+const { assertEventInOrg } = require("../middleware/orgAccess");
 const { ADMIN_ROLES } = require("../config/roles");
 const httpError = require("../utils/httpError");
 const Budget = require("../models/Budget");
@@ -24,6 +25,7 @@ router.get("/:eventId/budget", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
 
   const { budget, expenses, summary } = await Budget.getBudgetWithSummary(req.params.eventId);
   res.json({ budget, expenses, summary });
@@ -35,6 +37,7 @@ router.put("/:eventId/budget", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
   if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
   const { totalBudget, currency } = req.body || {};
@@ -70,6 +73,7 @@ router.post("/:eventId/expenses", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
   if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
   const { category, description, vendor, amount, expenseDate, status } = req.body || {};
@@ -126,6 +130,7 @@ router.patch("/:eventId/expenses/:expenseId", ...adminOnly, async (req, res) => 
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
   if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
   const existing = await Budget.findExpenseById(req.params.expenseId, req.params.eventId);

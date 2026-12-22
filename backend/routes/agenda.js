@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const { verifyToken, authorizeRoles } = require("../middleware/auth");
+const { assertEventInOrg } = require("../middleware/orgAccess");
 const { ADMIN_ROLES } = require("../config/roles");
 const httpError = require("../utils/httpError");
 const AgendaItem = require("../models/AgendaItem");
@@ -44,6 +45,7 @@ router.get("/:eventId/agenda", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
 
   const agendaItems = await AgendaItem.listByEvent(req.params.eventId);
   res.json({ agendaItems });
@@ -55,6 +57,7 @@ router.post("/:eventId/agenda", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
   if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
   const { title, description, itemType, speakerName, location, startsAt, endsAt } = req.body || {};
@@ -120,6 +123,7 @@ router.patch("/:eventId/agenda/:itemId", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
   if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
   const existing = await AgendaItem.findById(req.params.itemId, req.params.eventId);
@@ -194,6 +198,7 @@ router.delete("/:eventId/agenda/:itemId", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
   if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
   const deleted = await AgendaItem.remove(req.params.itemId, req.params.eventId);

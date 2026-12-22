@@ -1,11 +1,13 @@
 const express = require("express");
 const router = express.Router();
 const { verifyToken, authorizeRoles } = require("../middleware/auth");
+const { assertEventInOrg } = require("../middleware/orgAccess");
 const { ADMIN_ROLES } = require("../config/roles");
 const httpError = require("../utils/httpError");
 const Task = require("../models/Task");
 const User = require("../models/User");
 const Event = require("../models/Event");
+const Notification = require("../models/Notification");
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -19,15 +21,20 @@ function checkTaskId(req) {
   if (!UUID_RE.test(req.params.taskId)) throw httpError(400, "Invalid task id");
 }
 
-async function validateAssignee(assignedTo) {
+async function validateAssignee(assignedTo, orgId) {
   if (assignedTo === undefined) return undefined;
   if (assignedTo === null || assignedTo === "") return null;
   if (typeof assignedTo !== "string" || !UUID_RE.test(assignedTo)) {
     throw httpError(400, "Invalid assignedTo id");
   }
   const user = await User.findById(assignedTo);
-  if (!user || user.status !== "ACTIVE" || !ADMIN_ROLES.includes(user.role)) {
-    throw httpError(400, "assignedTo must be an existing ACTIVE admin user");
+  if (
+    !user ||
+    user.status !== "ACTIVE" ||
+    !ADMIN_ROLES.includes(user.role) ||
+    user.organizationId !== orgId
+  ) {
+    throw httpError(400, "assignedTo must be an ACTIVE admin user in your organization");
   }
   return assignedTo;
 }
@@ -47,6 +54,7 @@ router.get("/:eventId/tasks", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
 
   const { status, assignedTo, overdue } = req.query;
   if (status !== undefined && !Task.TASK_STATUSES.includes(status)) {
@@ -70,6 +78,7 @@ router.post("/:eventId/tasks", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
   if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
   const { title, description, status, priority, assignedTo, dueDate } = req.body || {};
@@ -94,7 +103,7 @@ router.post("/:eventId/tasks", ...adminOnly, async (req, res) => {
     throw httpError(400, `priority must be one of: ${Task.TASK_PRIORITIES.join(", ")}`);
   }
 
-  const validatedAssignee = await validateAssignee(assignedTo);
+  const validatedAssignee = await validateAssignee(assignedTo, event.organizationId);
   const parsedDueDate = parseDueDate(dueDate);
 
   const task = await Task.create({
@@ -108,6 +117,14 @@ router.post("/:eventId/tasks", ...adminOnly, async (req, res) => {
     createdBy: req.user.id,
   });
 
+  if (task.assignedTo) {
+    await Notification.create({
+      userId: task.assignedTo,
+      eventId: event.id,
+      message: `Task assigned for "${event.title}": ${task.title}`,
+    }).catch(() => {});
+  }
+
   res.status(201).json({ task });
 });
 
@@ -118,6 +135,7 @@ router.patch("/:eventId/tasks/:taskId", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
   if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
   const { title, description, status, priority, assignedTo, dueDate } = req.body || {};
@@ -149,7 +167,7 @@ router.patch("/:eventId/tasks/:taskId", ...adminOnly, async (req, res) => {
     updateData.priority = priority;
   }
   if (assignedTo !== undefined) {
-    updateData.assignedTo = await validateAssignee(assignedTo);
+    updateData.assignedTo = await validateAssignee(assignedTo, event.organizationId);
   }
   if (dueDate !== undefined) {
     updateData.dueDate = parseDueDate(dueDate);
@@ -168,6 +186,7 @@ router.delete("/:eventId/tasks/:taskId", ...adminOnly, async (req, res) => {
 
   const event = await Event.findById(req.params.eventId);
   if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
   if (event.status === "CANCELLED") throw httpError(409, "Event is cancelled");
 
   const deleted = await Task.remove(req.params.taskId, req.params.eventId);
