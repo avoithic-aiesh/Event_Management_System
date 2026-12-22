@@ -11,5 +11,6 @@ router.use("/events", require("./planning"));
 router.use("/tasks", require("./tasks-cross-event"));
 router.use("/registrations", require("./registrations"));
 router.use("/notifications", require("./notifications"));
+router.use("/ai", require("./ai"));
 
 module.exports = router;

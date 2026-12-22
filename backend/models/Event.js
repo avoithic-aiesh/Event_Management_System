@@ -2,7 +2,21 @@ const db = require("../config/db");
 
 const STATUSES = ["DRAFT", "PUBLISHED", "CANCELLED"];
 
-const COLUMNS = "id, title, description, venue, starts_at, ends_at, capacity, status, category, tags, image_url, created_by, created_at";
+// Suggested event categories. Used by the AI draft assistant to pick a category.
+// Event create/update does not enforce this list, so existing rows stay valid.
+const EVENT_CATEGORIES = [
+  "Workshop",
+  "Seminar",
+  "Cultural",
+  "Concert",
+  "Sports",
+  "Competition",
+  "Meetup",
+  "Volunteering",
+  "Other",
+];
+
+const COLUMNS = "id, title, description, venue, starts_at, ends_at, capacity, status, category, tags, image_url, address, city, created_by, created_at";
 
 // Reads also carry how many people are registered, which the routes need
 // for the capacity and draft rules.
@@ -25,6 +39,8 @@ const UPDATABLE = {
   category: "category",
   tags: "tags",
   imageUrl: "image_url",
+  address: "address",
+  city: "city",
 };
 
 function fromRow(row) {
@@ -45,6 +61,8 @@ function fromRow(row) {
     category: row.category ?? null,
     tags: row.tags ?? [],
     imageUrl: row.image_url ?? null,
+    address: row.address ?? null,
+    city: row.city ?? null,
     createdBy: row.created_by,
     createdAt: row.created_at,
   };
@@ -119,12 +137,14 @@ async function create({
   category = null,
   tags = [],
   imageUrl = null,
+  address = null,
+  city = null,
   createdBy,
 }) {
   const { rows } = await db.query(
-    `INSERT INTO events (title, description, venue, starts_at, ends_at, capacity, status, category, tags, image_url, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
-    [title, description, venue, startsAt, endsAt, capacity, status, category, tags, imageUrl, createdBy]
+    `INSERT INTO events (title, description, venue, starts_at, ends_at, capacity, status, category, tags, image_url, address, city, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
+    [title, description, venue, startsAt, endsAt, capacity, status, category, tags, imageUrl, address, city, createdBy]
   );
   return findById(rows[0].id);
 }
@@ -148,4 +168,4 @@ async function remove(id) {
   return rowCount > 0;
 }
 
-module.exports = { STATUSES, list, findById, create, update, remove };
+module.exports = { STATUSES, EVENT_CATEGORIES, list, findById, create, update, remove };

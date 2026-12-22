@@ -62,6 +62,8 @@ ALTER TABLE events ALTER COLUMN status SET DEFAULT 'DRAFT';
 ALTER TABLE events ADD COLUMN IF NOT EXISTS category  VARCHAR(50);
 ALTER TABLE events ADD COLUMN IF NOT EXISTS tags      TEXT[] NOT NULL DEFAULT '{}';
 ALTER TABLE events ADD COLUMN IF NOT EXISTS image_url TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS address   VARCHAR(200);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS city      VARCHAR(80);
 
 -- Attendance columns for databases created before attendance tracking existed.
 ALTER TABLE registrations ADD COLUMN IF NOT EXISTS attended BOOLEAN NOT NULL DEFAULT false;

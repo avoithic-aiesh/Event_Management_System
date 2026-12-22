@@ -7,7 +7,21 @@ const env = {
   DATABASE_URL: process.env.DATABASE_URL,
   JWT_SECRET: process.env.JWT_SECRET,
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || "1d",
+
+  // AI draft assistant. Optional: the server starts without these, and the
+  // AI endpoint answers 503 until a provider is configured.
+  LLM_PROVIDER: (process.env.LLM_PROVIDER || "mock").trim().toLowerCase(),
+  LLM_API_KEY: process.env.LLM_API_KEY || "",
+  LLM_MODEL: (process.env.LLM_MODEL || "").trim(),
+  LLM_TIMEOUT_MS: positiveInt(process.env.LLM_TIMEOUT_MS, 20000),
+  LLM_MAX_OUTPUT_TOKENS: positiveInt(process.env.LLM_MAX_OUTPUT_TOKENS, 800),
 };
+
+// Falls back to the default when the value is missing or not a positive whole number.
+function positiveInt(value, fallback) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
 
 // Stop at startup with a clear message instead of failing later.
 if (!env.DATABASE_URL) {

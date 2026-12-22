@@ -90,6 +90,23 @@ function validate(body, requireAll) {
     if (!ok) throw httpError(400, "Image must be an http(s) link");
     out.imageUrl = value === "" ? null : value;
   }
+  // Optional location details. Trimmed; an empty string clears the field (null).
+  if (sent("address")) {
+    if (body.address !== null && typeof body.address !== "string") {
+      throw httpError(400, "Address must be text");
+    }
+    const address = body.address === null ? "" : body.address.trim();
+    if (address.length > 200) throw httpError(400, "Address must be 200 characters or fewer");
+    out.address = address || null;
+  }
+  if (sent("city")) {
+    if (body.city !== null && typeof body.city !== "string") {
+      throw httpError(400, "City must be text");
+    }
+    const city = body.city === null ? "" : body.city.trim();
+    if (city.length > 80) throw httpError(400, "City must be 80 characters or fewer");
+    out.city = city || null;
+  }
   return out;
 }
 
