@@ -3,6 +3,12 @@ const env = require("../config/env");
 const User = require("../models/User");
 const httpError = require("../utils/httpError");
 
+// A session from before the last password change carries an older version,
+// so a password change or reset signs out every other session.
+function isStaleSession(payload, user) {
+  return (payload.tv ?? 0) !== user.tokenVersion;
+}
+
 // Step 1: who are you? Reads the token and loads the user into req.user.
 // The user is loaded from the database each time, so a suspended account stops working at once.
 async function verifyToken(req, _res, next) {
@@ -20,6 +26,9 @@ async function verifyToken(req, _res, next) {
   const user = await User.findById(payload.sub);
   if (!user || user.status !== "ACTIVE")
     throw httpError(401, "Account not available");
+  if (isStaleSession(payload, user)) {
+    throw httpError(401, "Your password was changed. Please log in again");
+  }
 
   req.user = user;
   next();
@@ -41,7 +50,7 @@ async function optionalAuth(req, _res, next) {
   }
 
   const user = await User.findById(payload.sub);
-  if (user && user.status === "ACTIVE") req.user = user;
+  if (user && user.status === "ACTIVE" && !isStaleSession(payload, user)) req.user = user;
   next();
 }
 
