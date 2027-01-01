@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const { verifyToken, authorizeRoles } = require("../middleware/auth");
+const { requireAdminOrg } = require("../middleware/orgAccess");
 const { ADMIN_ROLES } = require("../config/roles");
 const httpError = require("../utils/httpError");
 const Task = require("../models/Task");
@@ -8,8 +9,9 @@ const Task = require("../models/Task");
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const adminOnly = [verifyToken, authorizeRoles(...ADMIN_ROLES)];
 
-// GET /api/tasks
+// GET /api/tasks  (scoped to caller's organization)
 router.get("/", ...adminOnly, async (req, res) => {
+  const orgId = requireAdminOrg(req.user);
   const { eventId, assignedTo, status, overdue } = req.query;
 
   if (eventId !== undefined && !UUID_RE.test(String(eventId))) {
@@ -23,6 +25,7 @@ router.get("/", ...adminOnly, async (req, res) => {
   }
 
   const tasks = await Task.listAll({
+    organizationId: orgId,
     eventId,
     assignedTo,
     status,
@@ -32,9 +35,10 @@ router.get("/", ...adminOnly, async (req, res) => {
   res.json({ tasks });
 });
 
-// GET /api/tasks/workload
-router.get("/workload", ...adminOnly, async (_req, res) => {
-  const workload = await Task.workload();
+// GET /api/tasks/workload  (scoped to caller's organization)
+router.get("/workload", ...adminOnly, async (req, res) => {
+  const orgId = requireAdminOrg(req.user);
+  const workload = await Task.workload(orgId);
   res.json({ workload });
 });
 

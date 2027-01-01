@@ -3,8 +3,15 @@ const Event = require("../models/Event");
 const Registration = require("../models/Registration");
 const Notification = require("../models/Notification");
 const { verifyToken, optionalAuth, authorizeRoles } = require("../middleware/auth");
+const { requireAdminOrg, assertEventInOrg } = require("../middleware/orgAccess");
+const { assertOrganizationCanPublish } = require("../middleware/orgAccess");
+const User = require("../models/User");
 const httpError = require("../utils/httpError");
-const db = require("../config/db");
+const TaskAttachment = require("../models/TaskAttachment");
+const fileStorage = require("../services/fileStorage");
+const Participant = require("../models/Participant");
+const mailer = require("../services/mailer");
+const emailTemplates = require("../services/emailTemplates");
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const adminOnly = [verifyToken, authorizeRoles("ADMIN", "SUPER_ADMIN")];
@@ -90,6 +97,23 @@ function validate(body, requireAll) {
     if (!ok) throw httpError(400, "Image must be an http(s) link");
     out.imageUrl = value === "" ? null : value;
   }
+  // Optional location details. Trimmed; an empty string clears the field (null).
+  if (sent("address")) {
+    if (body.address !== null && typeof body.address !== "string") {
+      throw httpError(400, "Address must be text");
+    }
+    const address = body.address === null ? "" : body.address.trim();
+    if (address.length > 200) throw httpError(400, "Address must be 200 characters or fewer");
+    out.address = address || null;
+  }
+  if (sent("city")) {
+    if (body.city !== null && typeof body.city !== "string") {
+      throw httpError(400, "City must be text");
+    }
+    const city = body.city === null ? "" : body.city.trim();
+    if (city.length > 80) throw httpError(400, "City must be 80 characters or fewer");
+    out.city = city || null;
+  }
   return out;
 }
 
@@ -147,25 +171,13 @@ router.get("/schedule/check", ...adminOnly, async (req, res) => {
   if (ends <= starts) {
     return res.status(400).json({ message: "endsAt must be after startsAt", conflicts: [] });
   }
-  const { rows } = await db.query(
-    `SELECT id, title, venue, starts_at, ends_at, status FROM events WHERE LOWER(TRIM(venue)) = LOWER(TRIM($1)) AND status <> 'CANCELLED'`,
-    [venue.trim()]
-  );
-  const conflicts = [];
-  for (const row of rows) {
-    // Skip the event being excluded (for update operations)
-    if (excludeId && row.id === excludeId) continue;
-    const otherStarts = new Date(row.starts_at);
-    const otherEnds = new Date(row.ends_at);
-    if (starts < otherEnds && ends > otherStarts) {
-      conflicts.push({
-        id: row.id,
-        title: row.title,
-        startsAt: row.starts_at,
-        endsAt: row.ends_at,
-      });
-    }
-  }
+  const conflicts = await Event.findVenueConflicts({
+    venue: String(venue).trim(),
+    startsAt: starts,
+    endsAt: ends,
+    organizationId: requireAdminOrg(req.user),
+    excludeId: excludeId && UUID_RE.test(String(excludeId)) ? String(excludeId) : null,
+  });
   res.json({ conflicts });
 });
 
@@ -174,93 +186,84 @@ router.get("/", async (req, res) => {
   await sendList(res, listOptions(req));
 });
 
-// GET /api/events/admin/all  (ADMIN, SUPER_ADMIN)  Drafts and cancelled too.
-// Declared before /:id so "admin" is never read as an event id.
+// GET /api/events/admin/all  (ADMIN, SUPER_ADMIN — caller's organization only)
 router.get("/admin/all", ...adminOnly, async (req, res) => {
-  await sendList(res, { ...listOptions(req), onlyPublished: false });
+  const orgId = requireAdminOrg(req.user);
+  await sendList(res, { ...listOptions(req), onlyPublished: false, organizationId: orgId });
 });
 
-// GET /api/events/:id  (public)  Drafts are 404 unless an admin asks.
+// GET /api/events/:id  (public)  Drafts are 404 unless an admin of that organization asks.
 router.get("/:id", optionalAuth, async (req, res) => {
   checkId(req);
-  const isAdmin = req.user && (req.user.role === "ADMIN" || req.user.role === "SUPER_ADMIN");
-  const event = await Event.findById(req.params.id, { publicOnly: !isAdmin });
+  const event = await Event.findById(req.params.id);
   if (!event) throw httpError(404, "Event not found");
+  const isSameOrgAdmin =
+    req.user &&
+    (req.user.role === "ADMIN" || req.user.role === "SUPER_ADMIN") &&
+    req.user.organizationId &&
+    req.user.organizationId === event.organizationId;
+  if (event.status === "DRAFT" && !isSameOrgAdmin) {
+    throw httpError(404, "Event not found");
+  }
+  // Events of organizations that are not verified are not public.
+  if (!event.organizationVerified && !isSameOrgAdmin) {
+    throw httpError(404, "Event not found");
+  }
   res.json({ event });
 });
 
-// POST /api/events  { title, description?, venue, startsAt, endsAt, capacity, status?, category?, tags?, imageUrl? }  (ADMIN, SUPER_ADMIN)
+// POST /api/events  { title, description?, venue, startsAt, endsAt, capacity, status?, category?, tags?, imageUrl? }
 router.post("/", ...adminOnly, async (req, res) => {
+  const orgId = requireAdminOrg(req.user);
   const body = req.body || {};
   if (body.status !== undefined && body.status !== "DRAFT" && body.status !== "PUBLISHED") {
     throw httpError(400, "New events can only be created as DRAFT or PUBLISHED");
   }
+  if (body.status === "PUBLISHED") await assertOrganizationCanPublish(orgId);
 
   const data = validate(body, true);
   if (data.endsAt <= data.startsAt) throw httpError(400, "endsAt must be after startsAt");
 
-  // Check venue conflict (same venue case-insensitive, not CANCELLED, overlapping time)
-  const { rows: conflictRows } = await db.query(
-    `SELECT id, title, venue, starts_at, ends_at FROM events WHERE LOWER(TRIM(venue)) = LOWER(TRIM($1)) AND status <> 'CANCELLED'`,
-    [data.venue]
-  );
-  const conflicts = [];
-  for (const row of conflictRows) {
-    const otherStarts = new Date(row.starts_at);
-    const otherEnds = new Date(row.ends_at);
-    const starts = new Date(data.startsAt);
-    const ends = new Date(data.endsAt);
-    if (starts < otherEnds && ends > otherStarts) {
-      conflicts.push({
-        id: row.id,
-        title: row.title,
-        startsAt: row.starts_at,
-        endsAt: row.ends_at,
-      });
-    }
-  }
+  // Venue conflict: same venue (case-insensitive), not cancelled, overlapping time.
+  const conflicts = await Event.findVenueConflicts({
+    venue: data.venue,
+    startsAt: data.startsAt,
+    endsAt: data.endsAt,
+    organizationId: orgId,
+  });
   if (conflicts.length > 0) {
     return res.status(409).json({ message: "Venue conflict", conflicts: conflicts });
   }
 
-  const event = await Event.create({ ...data, createdBy: req.user.id });
+  const event = await Event.create({ ...data, organizationId: orgId, createdBy: req.user.id });
+  if (event.status === "PUBLISHED") {
+    await Participant.ensureDefaultReminder(event.id).catch(() => {});
+  }
   res.status(201).json({ event });
 });
 
-// PATCH /api/events/:id  (ADMIN, SUPER_ADMIN)  Send only the fields to change.
+// PATCH /api/events/:id  (ADMIN, SUPER_ADMIN — same organization only)
 router.patch("/:id", ...adminOnly, async (req, res) => {
   checkId(req);
   const changes = validate(req.body || {}, false);
 
   const current = await Event.findById(req.params.id);
   if (!current) throw httpError(404, "Event not found");
+  assertEventInOrg(current, req.user);
 
   const startsAt = changes.startsAt || current.startsAt;
   const endsAt = changes.endsAt || current.endsAt;
   if (endsAt <= startsAt) throw httpError(400, "endsAt must be after startsAt");
 
-  // Check venue conflict on update (same venue case-insensitive, not CANCELLED, overlapping time, excluding current event)
-  if (changes.venue !== undefined) {
-    const { rows: conflictRows } = await db.query(
-      `SELECT id, title, venue, starts_at, ends_at FROM events WHERE LOWER(TRIM(venue)) = LOWER(TRIM($1)) AND status <> 'CANCELLED'`,
-      [changes.venue]
-    );
-    const conflicts = [];
-    for (const row of conflictRows) {
-      if (row.id === req.params.id) continue;
-      const otherStarts = new Date(row.starts_at);
-      const otherEnds = new Date(row.ends_at);
-      const starts = changes.startsAt || current.startsAt;
-      const ends = changes.endsAt || current.endsAt;
-      if (new Date(starts) < otherEnds && new Date(ends) > otherStarts) {
-        conflicts.push({
-          id: row.id,
-          title: row.title,
-          startsAt: row.starts_at,
-          endsAt: row.ends_at,
-        });
-      }
-    }
+  // Venue conflict on update: re-checked when the venue or the time changes.
+  if (changes.venue !== undefined || changes.startsAt || changes.endsAt) {
+    const conflicts = await Event.findVenueConflicts({
+      venue: changes.venue !== undefined ? changes.venue : current.venue,
+      startsAt,
+      endsAt,
+      organizationId: current.organizationId,
+      excludeId: current.id,
+    });
     if (conflicts.length > 0) {
       return res.status(409).json({ message: "Venue conflict", conflicts: conflicts });
     }
@@ -274,26 +277,53 @@ router.patch("/:id", ...adminOnly, async (req, res) => {
     if (changes.status === "DRAFT" && current.registeredCount > 0) {
       throw httpError(409, "This event has registrations. Cancel it instead of moving it back to draft");
     }
+    if (changes.status === "PUBLISHED") {
+      await assertOrganizationCanPublish(current.organizationId);
+    }
   }
 
   if (changes.capacity !== undefined && changes.capacity < current.registeredCount) {
     throw httpError(409, `${current.registeredCount} people are already registered, so capacity cannot be lower`);
   }
 
-  res.json({ event: await Event.update(req.params.id, changes) });
+  const updatedEvent = await Event.update(req.params.id, changes);
+  if (changes.status === "PUBLISHED" && current.status !== "PUBLISHED") {
+    await Participant.ensureDefaultReminder(current.id).catch(() => {});
+  }
+  if (changes.status && changes.status !== current.status) {
+    try {
+      const orgAdmins = await User.listAdminsByOrganization(current.organizationId);
+      await Promise.all(
+        orgAdmins.map((admin) =>
+          Notification.create({
+            userId: admin.id,
+            eventId: current.id,
+            message: `Event "${updatedEvent.title}" status changed to ${changes.status}.`,
+          })
+        )
+      );
+    } catch {
+      // Non-blocking notification
+    }
+  }
+  res.json({ event: updatedEvent });
 });
 
-// DELETE /api/events/:id  (ADMIN, SUPER_ADMIN)  Drafts only.
+// DELETE /api/events/:id  (ADMIN, SUPER_ADMIN — same organization, drafts only)
 router.delete("/:id", ...adminOnly, async (req, res) => {
   checkId(req);
   const current = await Event.findById(req.params.id);
   if (!current) throw httpError(404, "Event not found");
+  assertEventInOrg(current, req.user);
 
   if (current.status !== "DRAFT") {
     throw httpError(409, "Only draft events can be deleted. Cancel the event instead");
   }
 
+  // Deleting the event deletes its tasks; their attachment files go too.
+  const storageKeys = await TaskAttachment.storageKeysForEvent(req.params.id);
   await Event.remove(req.params.id);
+  await Promise.all(storageKeys.map((key) => fileStorage.remove(key).catch(() => {})));
   res.status(204).end();
 });
 
@@ -321,6 +351,35 @@ router.post("/:id/register", verifyToken, async (req, res) => {
       eventId: req.params.id,
       message: `You are registered for ${event ? event.title : "an event"}`,
     });
+    if (event && req.user.emailNotifications) {
+      await mailer.queue([
+        {
+          to: req.user.email,
+          kind: "REGISTRATION_CONFIRMED",
+          ...emailTemplates.registrationConfirmed({
+            name: req.user.fullName,
+            eventTitle: event.title,
+            startsAt: event.startsAt,
+            venue: event.venue,
+            eventId: event.id,
+          }),
+        },
+      ]);
+    }
+    if (event && event.organizationId) {
+      const orgAdmins = await User.listAdminsByOrganization(event.organizationId);
+      await Promise.all(
+        orgAdmins
+          .filter((admin) => admin.id !== req.user.id)
+          .map((admin) =>
+            Notification.create({
+              userId: admin.id,
+              eventId: event.id,
+              message: `${req.user.fullName} registered for "${event.title}".`,
+            })
+          )
+      );
+    }
   } catch (err) {
     console.warn("Could not create registration notification:", err.message);
   }
@@ -334,17 +393,36 @@ router.delete("/:id/register", verifyToken, async (req, res) => {
   if (!(await Registration.cancel(req.params.id, req.user.id))) {
     throw httpError(404, "You are not registered for this event");
   }
+  try {
+    const event = await Event.findById(req.params.id);
+    if (event && event.organizationId) {
+      const orgAdmins = await User.listAdminsByOrganization(event.organizationId);
+      await Promise.all(
+        orgAdmins.map((admin) =>
+          Notification.create({
+            userId: admin.id,
+            eventId: event.id,
+            message: `${req.user.fullName} cancelled registration for "${event.title}".`,
+          })
+        )
+      );
+    }
+  } catch {
+    // Non-blocking notification
+  }
   res.status(204).end();
 });
 
-// GET /api/events/:id/registrations  (ADMIN, SUPER_ADMIN)  Who is attending.
+// GET /api/events/:id/registrations  (ADMIN, SUPER_ADMIN — same organization only)
 router.get("/:id/registrations", ...adminOnly, async (req, res) => {
   checkId(req);
-  if (!(await Event.findById(req.params.id))) throw httpError(404, "Event not found");
+  const event = await Event.findById(req.params.id);
+  if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
   res.json({ registrations: await Registration.listForEvent(req.params.id) });
 });
 
-// PATCH /api/events/:id/registrations/:registrationId  { attended: true }  (ADMIN, SUPER_ADMIN)
+// PATCH /api/events/:id/registrations/:registrationId  { attended: true }
 router.patch("/:id/registrations/:registrationId", ...adminOnly, async (req, res) => {
   checkId(req);
   checkRegistrationId(req);
@@ -352,7 +430,9 @@ router.patch("/:id/registrations/:registrationId", ...adminOnly, async (req, res
   if (typeof attended !== "boolean") {
     throw httpError(400, "attended must be true or false");
   }
-  if (!(await Event.findById(req.params.id))) throw httpError(404, "Event not found");
+  const event = await Event.findById(req.params.id);
+  if (!event) throw httpError(404, "Event not found");
+  assertEventInOrg(event, req.user);
 
   const registration = await Registration.setAttendance(
     req.params.registrationId,
