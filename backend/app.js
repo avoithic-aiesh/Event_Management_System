@@ -6,6 +6,7 @@ const morgan = require("morgan");
 const env = require("./config/env");
 const routes = require("./routes");
 const { notFound, errorHandler } = require("./middleware/errorHandler");
+const { startJobs } = require("./jobs/scheduler");
 
 const app = express();
 
@@ -21,4 +22,5 @@ app.use(errorHandler); // keep this last
 
 app.listen(env.PORT, () => {
   console.log(`API running on http://localhost:${env.PORT}`);
+  if (env.JOBS_ENABLED) startJobs();
 });
