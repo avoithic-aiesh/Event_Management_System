@@ -21,12 +21,18 @@ async function register(eventId, userId) {
     await client.query("BEGIN");
 
     const { rows: events } = await client.query(
-      "SELECT capacity, status, ends_at FROM events WHERE id = $1 FOR UPDATE",
+      `SELECT e.capacity, e.status, e.ends_at, o.verification_status
+       FROM events e
+       LEFT JOIN organizations o ON o.id = e.organization_id
+       WHERE e.id = $1
+       FOR UPDATE OF e`,
       [eventId]
     );
     const event = events[0];
     if (!event) return await finish(client, "EVENT_NOT_FOUND");
     if (event.status === "DRAFT") return await finish(client, "EVENT_NOT_FOUND");
+    // Events of unverified or suspended organizations are not public.
+    if (event.verification_status !== "VERIFIED") return await finish(client, "EVENT_NOT_FOUND");
     if (event.status !== "PUBLISHED") return await finish(client, "EVENT_CANCELLED");
 
     if (new Date(event.ends_at).getTime() <= Date.now()) {
